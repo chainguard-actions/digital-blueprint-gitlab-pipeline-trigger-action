@@ -1,0 +1,48 @@
+name: Test artifact and job log download
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Start mock GitLab server
+        run: |
+          rm -f /tmp/mock-gitlab-requests.log
+          rm -rf "$RUNNER_TEMP/gl-downloads"
+          nohup python3 "$GITHUB_WORKSPACE/tests/fixtures/mock_gitlab.py" 8929 success > /tmp/mock-gitlab.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8929/health >/dev/null; then echo "mock up"; exit 0; fi
+            sleep 1
+          done
+          cat /tmp/mock-gitlab.log
+          exit 1
+      - id: action
+        uses: .
+        with:
+          host: http://127.0.0.1:8929
+          id: group/project
+          ref: main
+          trigger_token: tok
+          access_token: acc
+          download_artifacts: "true"
+          download_job_logs: "true"
+          download_path: ${{ runner.temp }}/gl-downloads
+      - name: Assert outputs and files
+        env:
+          STATUS: ${{ steps.action.outputs.status }}
+          ARTIFACTS: ${{ steps.action.outputs.artifacts_downloaded }}
+          DL: ${{ runner.temp }}/gl-downloads
+        run: |
+          echo "status: $STATUS artifacts_downloaded: $ARTIFACTS"
+          find "$DL" -type f -print
+          if [ "$STATUS" != "success" ]; then echo "FAIL: status"; exit 1; fi
+          if [ "$ARTIFACTS" != "true" ]; then echo "FAIL: artifacts_downloaded should be true"; exit 1; fi
+          f="$DL/job_1001_build_job/artifacts/result.txt"
+          if [ ! -f "$f" ] || ! grep -q 'artifact-content-42' "$f"; then echo "FAIL: extracted artifact missing"; exit 1; fi
+          if [ -f "$DL/job_1001_build_job/artifacts.zip" ]; then echo "FAIL: zip should be removed"; exit 1; fi
+          for j in job_1001_build_job job_1002_test; do
+            if [ ! -s "$DL/$j/job.log" ]; then echo "FAIL: missing log for $j"; exit 1; fi
+          done
+          grep -q '/jobs/1002/trace' "$DL/job_1002_test/job.log" || { echo "FAIL: wrong log content"; exit 1; }
+          echo "PASS"

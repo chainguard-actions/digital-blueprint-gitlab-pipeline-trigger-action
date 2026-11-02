@@ -1,0 +1,48 @@
+name: Test basic pipeline trigger success
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Start mock GitLab server
+        run: |
+          rm -f /tmp/mock-gitlab-requests.log
+          nohup python3 "$GITHUB_WORKSPACE/tests/fixtures/mock_gitlab.py" 8929 success > /tmp/mock-gitlab.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8929/health >/dev/null; then echo "mock up"; exit 0; fi
+            sleep 1
+          done
+          cat /tmp/mock-gitlab.log
+          exit 1
+      - id: action
+        uses: .
+        with:
+          host: http://127.0.0.1:8929
+          id: group/project
+          ref: main
+          trigger_token: test-trigger-token
+          access_token: test-access-token
+      - name: Assert outputs
+        env:
+          STATUS: ${{ steps.action.outputs.status }}
+          WEB_URL: ${{ steps.action.outputs.web_url }}
+          ARTIFACTS: ${{ steps.action.outputs.artifacts_downloaded }}
+        run: |
+          echo "status: $STATUS"
+          echo "web_url: $WEB_URL"
+          echo "artifacts_downloaded: '$ARTIFACTS'"
+          if [ "$STATUS" != "success" ]; then echo "FAIL: expected status success"; exit 1; fi
+          if [ "$WEB_URL" != "http://127.0.0.1:8929/group/project/-/pipelines/123" ]; then echo "FAIL: unexpected web_url"; exit 1; fi
+          if [ -n "$ARTIFACTS" ]; then echo "FAIL: artifacts_downloaded should be unset when download disabled"; exit 1; fi
+          echo "PASS"
+      - name: Assert requests sent to GitLab
+        run: |
+          cat /tmp/mock-gitlab-requests.log
+          grep -q '"path": "/api/v4/projects/group%2Fproject/trigger/pipeline"' /tmp/mock-gitlab-requests.log || { echo "FAIL: trigger request missing or project id not URL-encoded"; exit 1; }
+          grep -q 'test-trigger-token' /tmp/mock-gitlab-requests.log || { echo "FAIL: trigger token not sent"; exit 1; }
+          grep -q '"path": "/api/v4/projects/group%2Fproject/pipelines/123", "private_token": "test-access-token"' /tmp/mock-gitlab-requests.log || { echo "FAIL: poll request with access token missing"; exit 1; }
+          if grep -q '/jobs' /tmp/mock-gitlab-requests.log; then echo "FAIL: jobs should not be fetched"; exit 1; fi
+          if [ -d "$GITHUB_WORKSPACE/downloads" ]; then echo "FAIL: downloads dir should not exist"; exit 1; fi
+          echo "PASS"

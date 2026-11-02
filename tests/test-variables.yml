@@ -1,0 +1,53 @@
+name: Test pipeline variables are sent
+on:
+  workflow_dispatch:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - name: Start mock GitLab server
+        run: |
+          rm -f /tmp/mock-gitlab-requests.log
+          nohup python3 "$GITHUB_WORKSPACE/tests/fixtures/mock_gitlab.py" 8929 success > /tmp/mock-gitlab.log 2>&1 &
+          for i in $(seq 1 30); do
+            if curl -sf http://127.0.0.1:8929/health >/dev/null; then echo "mock up"; exit 0; fi
+            sleep 1
+          done
+          cat /tmp/mock-gitlab.log
+          exit 1
+      - id: action
+        uses: .
+        with:
+          host: http://127.0.0.1:8929
+          id: "42"
+          ref: release-1.0
+          trigger_token: tok
+          access_token: acc
+          verbose: "true"
+          variables: '{"VAR1": "value1", "VAR2": "value2"}'
+      - name: Assert status
+        env:
+          STATUS: ${{ steps.action.outputs.status }}
+        run: |
+          echo "status: $STATUS"
+          if [ "$STATUS" != "success" ]; then echo "FAIL"; exit 1; fi
+          echo "PASS"
+      - name: Assert trigger body
+        run: |
+          cat /tmp/mock-gitlab-requests.log
+          python3 - <<'EOF'
+          import json, sys
+          for line in open("/tmp/mock-gitlab-requests.log"):
+              r = json.loads(line)
+              if r["method"] == "POST" and r["path"] == "/api/v4/projects/42/trigger/pipeline":
+                  body = json.loads(r["body"])
+                  print("body:", body)
+                  assert body["token"] == "tok", "token mismatch"
+                  assert body["ref"] == "release-1.0", "ref mismatch"
+                  assert body["variables"] == {"VAR1": "value1", "VAR2": "value2"}, "variables mismatch"
+                  print("PASS")
+                  sys.exit(0)
+          print("FAIL: trigger request not found")
+          sys.exit(1)
+          EOF
